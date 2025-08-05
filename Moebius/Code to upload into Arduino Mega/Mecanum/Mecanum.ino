@@ -4,10 +4,10 @@
 #include <WProgram.h>
 #endif
 
-#include <ros.h>
-#include <ros/time.h>
+#include <ros2arduino.h>
 #include <geometry_msgs/Twist.h>
 #include <geometry_msgs/Vector3.h>
+#include <sensor_msgs/Imu.h>
 #include "MPU6050.h"
 #include "config.h"
 
@@ -46,16 +46,44 @@ char g_buffer[50];
 void commandCallback(const geometry_msgs::Twist& cmd_msg);
 void PIDCallback(const mbs_msgs::PID& pid);
 
-ros::NodeHandle nh;
+// ROS2 Node class
+class MecanumRobotNode : public ros2::Node
+{
+public:
+    MecanumRobotNode() : Node("mecanum_robot_node")
+    {
+        // Create subscribers
+        cmd_sub_ = this->create_subscription<geometry_msgs::Twist>(
+            "cmd_vel", 10, 
+            [this](const geometry_msgs::Twist::SharedPtr msg) {
+                this->commandCallback(*msg);
+            });
+            
+        pid_sub_ = this->create_subscription<mbs_msgs::PID>(
+            "pid", 10,
+            [this](const mbs_msgs::PID::SharedPtr msg) {
+                this->PIDCallback(*msg);
+            });
+        
+        // Create publishers
+        raw_imu_pub_ = this->create_publisher<mbs_msgs::Imu>("raw_imu", 10);
+        raw_vel_pub_ = this->create_publisher<mbs_msgs::Velocities>("raw_vel", 10);
+    }
 
-ros::Subscriber<geometry_msgs::Twist> cmd_sub("cmd_vel", commandCallback);
-ros::Subscriber<mbs_msgs::PID> pid_sub("pid", PIDCallback);
+    void commandCallback(const geometry_msgs::Twist& cmd_msg);
+    void PIDCallback(const mbs_msgs::PID& pid);
+    
+    // Make publishers public for access from global functions
+    ros2::Publisher<mbs_msgs::Imu>::SharedPtr raw_imu_pub_;
+    ros2::Publisher<mbs_msgs::Velocities>::SharedPtr raw_vel_pub_;
 
-mbs_msgs::Imu  raw_imu_msg;
-ros::Publisher raw_imu_pub("raw_imu", &raw_imu_msg);
+private:
+    ros2::Subscription<geometry_msgs::Twist>::SharedPtr cmd_sub_;
+    ros2::Subscription<mbs_msgs::PID>::SharedPtr pid_sub_;
+};
 
-mbs_msgs::Velocities raw_vel_msg;
-ros::Publisher raw_vel_pub("raw_vel", &raw_vel_msg);
+// Global node pointer
+MecanumRobotNode* node_ptr = nullptr;
 
 void PID_control()
 {
@@ -65,32 +93,29 @@ void PID_control()
 void setup()
 {
     Serial.begin(115200);
-    nh.initNode();
-    nh.getHardware()->setBaud(115200);
-    nh.subscribe(pid_sub);
-    nh.subscribe(cmd_sub);
-    nh.advertise(raw_vel_pub);
-    nh.advertise(raw_imu_pub);
-//    version_info();
+    
+    // Initialize ROS2
+    ros2::init();
+    node_ptr = new MecanumRobotNode();
+    
+    // Initialize hardware
     Mpu6050.initialize();           //初始化MPU6050
     Timer5.initialize(1000);
-    Timer5.attachInterrupt(PID_control); // blinkLED to run every 0.1 seconds
+    Timer5.attachInterrupt(PID_control); // PID control every 1ms
     Robot.Init();
-    //while (!nh.connected())
-    {
-      nh.spinOnce();
-    }
-
-    nh.loginfo("Ros Connected!");
     
     Wire.begin();
     delay(5);
-
+    
+    Serial.println("ROS2 Mecanum Robot Node Initialized!");
 }
 
 
 void loop()
 {
+    // Spin ROS2 node to handle callbacks
+    ros2::spin_some(node_ptr);
+    
     //this block drives the robot based on defined rate
     if ((millis() - g_prev_control_time) >= (1000 / COMMAND_RATE))
     {
@@ -133,18 +158,16 @@ void loop()
         g_prev_debug_time = millis();
         Robot.ReadOdom();
     }
-    //call all the callbacks waiting to be called
-    nh.spinOnce();
 }
 
-void PIDCallback(const mbs_msgs::PID& pid)
+void MecanumRobotNode::PIDCallback(const mbs_msgs::PID& pid)
 {
     //callback function every time PID constants are received from lino_pid for tuning
     //this callback receives pid object where P,I, and D constants are stored
     Robot.Update_PID(pid.p, pid.i, pid.d);
 }
 
-void commandCallback(const geometry_msgs::Twist& cmd_msg)
+void MecanumRobotNode::commandCallback(const geometry_msgs::Twist& cmd_msg)
 {
     //callback function every time linear and angular speed is received from 'cmd_vel' topic
     //this callback function receives cmd_msg object where linear and angular speed are stored
@@ -174,16 +197,19 @@ void publishVelocities()
     long RR_Wheel_Spd = RR_Wheel_Motor.getMotorRPM();
     
     double average_rpm_x = (LF_Wheel_Spd + LR_Wheel_Spd + RF_Wheel_Spd + RR_Wheel_Spd) / 4;
-    raw_vel_msg.linear_x = (average_rpm_x * (0.068 * PI)); // m/s
-    
     double average_rpm_y = (-LF_Wheel_Spd + LR_Wheel_Spd + RF_Wheel_Spd - RR_Wheel_Spd) / 4;
-    raw_vel_msg.linear_y = (average_rpm_y * (0.068 * PI)); // m/s
-    
     double average_rpm_a = (-LF_Wheel_Spd + LR_Wheel_Spd - RF_Wheel_Spd + RR_Wheel_Spd) / 4;
+    
+    // Create message
+    mbs_msgs::Velocities raw_vel_msg;
+    raw_vel_msg.linear_x = (average_rpm_x * (0.068 * PI)); // m/s
+    raw_vel_msg.linear_y = (average_rpm_y * (0.068 * PI)); // m/s
     raw_vel_msg.angular_z =  (average_rpm_a * (0.068 * PI)) / 0.26;
     
-    //publish raw_vel_msg object to ROS
-    raw_vel_pub.publish(&raw_vel_msg);
+    //publish raw_vel_msg object to ROS2
+    if (node_ptr) {
+        node_ptr->raw_vel_pub_->publish(raw_vel_msg);
+    }
 }
 
 void publishIMU()
@@ -206,9 +232,13 @@ void publishIMU()
   };
   //struct inputt expected_speed;
   // struct inputt expected_speed=Robot.ROS_MoveBase(g_req_linear_vel_x, g_req_linear_vel_y, g_req_angular_vel_z);
+  
+  // Create IMU message
+  mbs_msgs::Imu raw_imu_msg;
+  
   //陀螺仪量程 ±250°/s, 加速度量程 : ±8g
   //this function publishes raw IMU reading
-  raw_imu_msg.header.stamp = nh.now();
+  raw_imu_msg.header.stamp = ros2::now();
   raw_imu_msg.header.frame_id = "imu_link";
   //measure accelerometer
   raw_imu_msg.raw_linear_acceleration.x = (float)ax / 360.072;
@@ -226,20 +256,22 @@ void publishIMU()
   raw_imu_msg.raw_magnetic_field.x = LF_Wheel_Motor.getEncoderPosition();
   raw_imu_msg.raw_magnetic_field.y = RF_Wheel_Motor.getEncoderPosition();
   raw_imu_msg.raw_magnetic_field.z = LR_Wheel_Motor.getEncoderPosition();
-  //publish raw_imu_msg object to ROS
-  raw_imu_pub.publish(&raw_imu_msg);
-
+  
+  //publish raw_imu_msg object to ROS2
+  if (node_ptr) {
+      node_ptr->raw_imu_pub_->publish(raw_imu_msg);
   }
+}
 //}
 
 void printDebug()
 {
   sprintf (g_buffer, "Encoder LeftFront: %ld", LF_Wheel_Motor.getEncoderPosition());
-  nh.loginfo(g_buffer);
+  Serial.println(g_buffer);
   sprintf (g_buffer, "Encoder RightFront: %ld", RF_Wheel_Motor.getEncoderPosition());
-  nh.loginfo(g_buffer);
+  Serial.println(g_buffer);
   sprintf (g_buffer, "Encoder LeftRear: %ld", LR_Wheel_Motor.getEncoderPosition());
-  nh.loginfo(g_buffer);
+  Serial.println(g_buffer);
   sprintf (g_buffer, "Encoder RightRear: %ld", RR_Wheel_Motor.getEncoderPosition());
-  nh.loginfo(g_buffer);
+  Serial.println(g_buffer);
 }
